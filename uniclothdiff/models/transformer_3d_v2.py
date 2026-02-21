@@ -34,6 +34,9 @@ from uniclothdiff.models.positional_encoding import ActionEmbedding, PachifiedEm
 from uniclothdiff.registry import MODELS
 
 # @MODELS.register_module()
+from uniclothdiff.registry import MODELS
+
+@MODELS.register_module()
 class Transformer3Dv2Model(ModelMixin, ConfigMixin):
     _supports_gradient_checkpointing = True
 
@@ -249,8 +252,30 @@ class Transformer3Dv2Model(ModelMixin, ConfigMixin):
         if transpose:
             query = query.transpose(1, 2)
             key = key.transpose(1, 2)
-        # Compute pairwise distances, [B, N1, N2]
-        distance = torch.cdist(query, key)
+            
+        # Compute pairwise distances manually to allow custom epsilon for gradient safety
+        # torch.cdist(q, k) is equivalent to sqrt((q-k)^2). 
+        # If q approx k, gradient of sqrt(0) is NaN.
+        # Safe implementation: sqrt(dist_sq + eps)
+        
+        # Expand query and key to [B, N1, 1, C] and [B, 1, N2, C] to broadcast
+        # Memory Warning: This might be expensive for large N1, N2.
+        # N1=NumPoints (e.g. 1000), N2=NumCenters (e.g. 100). 1000x100x3 is small.
+        
+        # Current shapes: query [B, N1, C], key [B, N2, C]
+        
+        # dist_sq calculation using expansion
+        # dist_sq = torch.sum((query.unsqueeze(2) - key.unsqueeze(1))**2, dim=-1)
+        
+        # Alternative memory efficient ways: |x|^2 + |y|^2 - 2xy
+        # But expansion is numerically more stable for small dists.
+        
+        dist_sq = torch.sum((query.unsqueeze(2) - key.unsqueeze(1))**2, dim=-1)
+        
+        # Add epsilon before sqrt for gradient stability at 0
+        safe_eps = 1e-6
+        distance = torch.sqrt(dist_sq + safe_eps)
+        
         if k == 1:
             knn_dist, knn_ind = torch.min(distance, dim=2, keepdim=True)
         else:
@@ -262,7 +287,7 @@ class Transformer3Dv2Model(ModelMixin, ConfigMixin):
         query: torch.Tensor, 
         key: torch.Tensor, 
         k=3, 
-        eps=1e-8
+        eps=1e-5
     ):
         dist, idx = self.knn_points(query, key, k)
         inv_dist = 1.0 / torch.clamp(dist.square(), min=eps)
@@ -326,16 +351,20 @@ class Transformer3Dv2Model(ModelMixin, ConfigMixin):
 
         # input_hidden_states = hidden_states
         hidden_states, input_hidden_states = self.pos_embed(hidden_states)  # already add positional embeddings
+        
         num_patches = hidden_states.shape[1]
         
         # Prepare action embeddings for spatial block
         # batch_size num_tokens hidden_size -> (batch_size * num_frame) num_tokens hidden_size
         encoder_hidden_states = self.action_embedding(encoder_hidden_states)  # batch_size, num_action, 1024
+
         encoder_hidden_states_spatial = encoder_hidden_states.repeat_interleave(num_frame, dim=0).view(
             -1, encoder_hidden_states.shape[-2], encoder_hidden_states.shape[-1]
         )
 
         # for inference only
+        if isinstance(timestep, int):
+            timestep = torch.tensor(timestep, device=hidden_states.device)
         if len(timestep.shape) < 1:
             timestep = timestep.expand(batch_size)
         

@@ -29,6 +29,9 @@ class DDPM(DDPMScheduler):
             q_prev = model_kwargs.pop('q_prev')
             q_mask = model_kwargs.pop('mask')
             action = model_kwargs.pop('action')
+            if action.ndim == 4:
+                b, n_frames, n_pts, c = action.shape
+                action = action.reshape(b, n_frames*n_pts, c)
             
         sample_input = torch.cat([q_prev, noisy_input], dim=1)
         _, num_frames, _, _, _ = sample_input.shape
@@ -77,6 +80,9 @@ class DDPM(DDPMScheduler):
             q_prev = model_kwargs.pop('q_prev')
             q_mask = model_kwargs.pop('mask')
             action = model_kwargs.pop('action')
+            if action.ndim == 4:
+                b, n_frames, n_pts, c = action.shape
+                action = action.reshape(b, n_frames*n_pts, c)
        
         if noise is None:
             noise = torch.randn_like(input).to(weight_dtype).to(input.device)
@@ -96,6 +102,9 @@ class DDPM(DDPMScheduler):
             q_mask = q_mask.repeat(1, num_frames, 1, 1)
             sample_input = torch.cat([sample_input, q_mask], dim=-1)
         
+        if not torch.is_tensor(t):
+             t = torch.tensor(t).to(input.device)
+             
         model_output = model(
             hidden_states=sample_input,
             timestep=t,

@@ -206,11 +206,18 @@ class ClothDynamicsPipeline(DiffusionPipeline):
                     # B, N, C, H, W ---> B, C, N, H, W
                     model_input = model_input.permute(0, 2, 1, 3, 4)
                 
+                # Flatten action if 4D (B, T, N, C) -> (B, T*N, C)
+                # Note: action might have been concatenated for CFG (2*B, ...)
+                action_input = action if not do_classifier_free_guidance else action_cfg
+                if action_input.ndim == 4:
+                    b, t, n, c = action_input.shape
+                    action_input = action_input.reshape(b, t*n, c)
+                
                 # predict the noise residual
                 noise_pred = self.model(
                     model_input,
                     timestep=t,
-                    encoder_hidden_states=action if not do_classifier_free_guidance else action_cfg,
+                    encoder_hidden_states=action_input,
                 )[0]
 
                 # do classifier free guidance

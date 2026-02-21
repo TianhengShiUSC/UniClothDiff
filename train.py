@@ -23,6 +23,7 @@ from uniclothdiff.registry import (
     build_model, 
     build_scheduler
 )
+import uniclothdiff.models
 from uniclothdiff.utils.torch_utils import to_torch_dtype
 from uniclothdiff.utils.training_utils import (
     get_model_numel, 
@@ -306,6 +307,12 @@ def main():
                 continue
 
             with accelerator.accumulate(model):
+                # Check for weight corruption BEFORE forward pass
+                for name, param in model.named_parameters():
+                    if torch.isnan(param).any():
+                        logger.error(f"FATAL: Weights corrupted at start of step {global_step}! Param: {name}")
+                        raise ValueError("Weights are NaN")
+
                 input = batch.pop('q_delta')        # this is for training dynamics
                 if not config.do_classifier_free_guidance:
                     loss = diffusion_scheduler.training_losses(
@@ -326,11 +333,31 @@ def main():
                 avg_loss = accelerator.gather(loss.repeat(config.per_gpu_batch_size)).mean()
                 train_loss += avg_loss.item() / config.gradient_accumulation_steps
                 
+                if torch.isnan(avg_loss):
+                    logger.error(f"Step {global_step}: LOSS IS NAN! Checking Inputs:")
+                    
+                    # Check q_delta (popped earlier as 'input')
+                    if isinstance(input, torch.Tensor):
+                         v_min, v_max = input.min().item(), input.max().item()
+                         logger.error(f"  TARGET (q_delta): min={v_min}, max={v_max}")
+                         if torch.isnan(input).any(): logger.error("  TARGET HAS NAN!")
+
+                    for k, v in batch.items():
+                        if isinstance(v, torch.Tensor) and torch.is_floating_point(v):
+                             v_min, v_max = v.min().item(), v.max().item()
+                             logger.error(f"  Batch {k}: min={v_min}, max={v_max}")
+                             if torch.isnan(v).any(): logger.error(f"  {k} HAS NAN!")
+                
                 # Backpropagate
                 accelerator.backward(loss)
 
                 if accelerator.sync_gradients:
-                    accelerator.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+                    # Log Gradient Norm
+                    total_norm = accelerator.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+                    if hasattr(total_norm, "item"):
+                        logger.info(f"Step {global_step} Grad Norm: {total_norm.item()}")
+                    else:
+                        logger.info(f"Step {global_step} Grad Norm: {total_norm}")
                 
                 optimizer.step()
                 lr_scheduler.step()
@@ -379,8 +406,7 @@ def main():
                 
                 # Run sampling
                 if accelerator.is_main_process and \
-                    (global_step % config.sampling_steps == 0 or \
-                     global_step == 1):
+                    (global_step % config.sampling_steps == 0 or global_step == 1):
                     logger.info("***** Running sampling *****")
                     pipeline = ClothDynamicsPipeline(
                         model=accelerator.unwrap_model(model),
@@ -423,6 +449,10 @@ def main():
                     accelerator.log({"sampled_valid_loss": sample_valid_loss}, step=global_step)
                     del pipeline
                     torch.cuda.empty_cache()
+            
+            # Synchronize all processes after potential heavy operations (checkpointing/sampling)
+            # This prevents other ranks from timing out while rank 0 is busy
+            accelerator.wait_for_everyone()
                         
     accelerator.wait_for_everyone()
     accelerator.end_training()

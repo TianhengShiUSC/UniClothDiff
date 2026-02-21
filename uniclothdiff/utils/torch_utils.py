@@ -12,6 +12,7 @@ def to_torch_dtype(dtype):
             "fp16": torch.float16,
             "half": torch.float16,
             "bf16": torch.bfloat16,
+            "no": torch.float32, 
         }
         if dtype not in dtype_mapping:
             raise ValueError(f"{dtype} not in dtype mapping")

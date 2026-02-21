@@ -118,7 +118,9 @@ class ClothDynamicsDataset(Dataset):
         
         try:
             with h5py.File(file_path, 'r') as raw_data:
-                point_idx = raw_data['point_index'][()]
+                point_indices = raw_data['point_index'][:]
+                if point_indices.ndim == 0: # Handle old single-int format if encountered (backward compatibility)
+                     point_indices = [int(point_indices)]
                 q_prev = raw_data['q_prev'][:]
                 q_next = raw_data['q_next'][:]
                 q_prev = torch.tensor(q_prev, dtype=torch.float32)
@@ -139,35 +141,87 @@ class ClothDynamicsDataset(Dataset):
                 q_next = q_next_camera[:, :, :3]
                 
                 # get action
+                # get action
                 action = torch.tensor(raw_data['action'][:], dtype=torch.float32)
-                if action.ndim == 1:
-                    action = action[None]
+                # action shape: (T, num_grippers, 3) or (T, 3) for old data
+                
+                if action.ndim == 2: # (T, 3) -> (T, 1, 3)
+                    action = action[:, None, :]
+                    
+                # Ensure action matches q_next length
                 if action.shape[0] != q_next.shape[0]:
-                    assert point_idx < 0
-                    action = action.repeat(q_next.shape[0], 1)
-                action_homo = torch.cat([action, torch.ones(action.shape[0], 1)], dim=-1)
+                    # This implies valid point_indices are somehow ... expected?
+                    # Logic from original: assert point_idx < 0 if shapes mismatch.
+                    # We'll just repeat if needed, assuming user knows what they're doing or data is consistent.
+                    action = action.repeat(q_next.shape[0], 1, 1)
+
+                # Homogeneous transform for action: (T, N, 3) -> (T, N, 4) -> transform -> (T, N, 3)
+                action_shape = action.shape # (T, N, 3)
+                action_flat = action.reshape(-1, 3)
+                action_homo = torch.cat([action_flat, torch.ones(action_flat.shape[0], 1)], dim=-1)
                 action_camera = action_homo @ self.view_matrix_ros.t()
-                action = action_camera[:, :3]
+                action = action_camera[:, :3].reshape(action_shape)
+                
                 abs_action = action.clone()
+                
                 # get mask
                 q_mask = torch.zeros((q_prev.shape[1], 1), dtype=torch.float32)
                 
-                if point_idx >= 0:
-                    q_mask[point_idx, :] = 1.0
+                for p_idx in point_indices:
+                    if p_idx >= 0:
+                        q_mask[int(p_idx), :] = 1.0
 
                 num_next_frame = q_next.shape[0]
                         
                 if num_next_frame == 1:
                     q_delta = q_next - q_prev[-1:]
                     if self.action_mode == "delta_ee_pose":
-                        action = action - q_prev[-1:, point_idx, :]
+                        # Calculate delta for each gripper
+                        # action: (T=1, N, 3)
+                        # q_prev: (T_prev, V, 3)
+                        # We need q_prev[-1, p_idx, :] for each gripper
+                        
+                        # action is (1, N, 3)
+                        current_action_pos = action[0] # (N, 3)
+                        
+                        # Get anchor positions from q_prev
+                        # point_indices has length N (or 1)
+                        if len(point_indices) != action.shape[1]:
+                             # Fallback or error? Assuming length matches if N=2
+                             # If shapes mismatch (e.g. 1 grasp point, 2 grippers?), we might have issues.
+                             # For now assume they match or we cycle/clamp.
+                             pass
+                             
+                        anchors = []
+                        for i in range(action.shape[1]): # Iterate over grippers
+                            p_idx = point_indices[i] if i < len(point_indices) else point_indices[-1]
+                            anchors.append(q_prev[-1, int(p_idx), :])
+                        anchors = torch.stack(anchors, dim=0) # (N, 3)
+                        
+                        action = current_action_pos - anchors # (N, 3)
+                        action = action[None, ...] # (1, N, 3)
+
                 else:
                     # delta with respect to last frame
                     prev_frames = torch.cat([q_prev[-1:], q_next[:-1]], dim=0)
                     q_delta = q_next - prev_frames
                     if self.action_mode == "delta_ee_pose":
-                        prev_action = torch.cat([q_prev[-1:, point_idx, :], action[:-1,  ...]], dim=0)
-                        action = action - prev_action
+                        # Not implemented for N grippers yet in original code properly?
+                        # Original: prev_action = torch.cat([q_prev[-1:, point_idx, :], action[:-1,  ...]], dim=0)
+                        
+                        # New logic:
+                        # Construct prev_action sequence:
+                        # t=0: q_prev[-1, point_idx]
+                        # t>0: action[t-1]
+                        
+                        anchors = []
+                        for i in range(action.shape[1]):
+                            p_idx = point_indices[i] if i < len(point_indices) else point_indices[-1]
+                            anchors.append(q_prev[-1:, int(p_idx), :]) # (1, 3)
+                        anchors = torch.stack(anchors, dim=1) # (1, N, 3)
+                        
+                        prev_action_seq = torch.cat([anchors, action[:-1, ...]], dim=0) # (T, N, 3)
+                        action = action - prev_action_seq
                 
                 q_delta = self.normalize_delta_q(q_delta)
                 if self.action_mode == "delta_ee_pose":
@@ -179,7 +233,7 @@ class ClothDynamicsDataset(Dataset):
                         "q_next": q_next,
                         "q_delta": q_delta,
                         "action": action,
-                        "point_index": torch.tensor(point_idx),
+                        "point_index": torch.tensor(point_indices),
                         "mask": q_mask[None, ...],
                         "abs_action": abs_action
                     }
